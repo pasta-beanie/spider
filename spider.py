@@ -241,7 +241,7 @@ def to_brain(page: dict, md: Path) -> str:
     if not shutil.which("brain"):
         return ""
     try:
-        r = subprocess.run(["brain", "capture", "-t", "source", "--by", "spider"], input=digest(page, md),
+        r = subprocess.run(["brain", "capture", "-t", "source", "--by", "agent/spider"], input=digest(page, md),
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"brain: not sent ({e})"
