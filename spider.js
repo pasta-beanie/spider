@@ -75,7 +75,7 @@
       if (r) targets.push({ ...r, kind: 'image', label: '' });
     }
   }
-  const text = (main.innerText || '').slice(0, opts.maxText || 200000);
+  const text = main.innerText || '';
   // The opening: the first few real paragraphs, for the digest.
   const lead = [...main.querySelectorAll('p')].map((p) => clean(p.innerText)).filter((t) => t.length > 120).slice(0, 3);
 

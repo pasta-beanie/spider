@@ -236,18 +236,32 @@ def digest(page: dict, md: Path) -> str:
     return "\n".join(out)
 
 
-def to_brain(page: dict, md: Path) -> str:
-    """Pipe the digest to `brain capture`, if there is a brain. A line saying what happened; never raises."""
+def to_brain(page: dict, md: Path) -> tuple[bool, str]:
+    """Pipe the digest to `brain capture`, if there is a brain. (sent?, a line saying what happened); never raises."""
     if not shutil.which("brain"):
-        return ""
+        return False, ""
     try:
         r = subprocess.run(["brain", "capture", "-t", "source", "--by", "agent/spider"], input=digest(page, md),
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return f"brain: not sent ({e})"
+        return False, f"brain: not sent ({e})"
     if r.returncode:
-        return f"brain: not sent ({r.stderr.strip()[:200]})"
-    return f"brain: {r.stdout.split()[0] if r.stdout.split() else 'captured'}"
+        return False, f"brain: not sent ({r.stderr.strip()[:200]})"
+    return True, f"brain: {r.stdout.split()[0] if r.stdout.split() else 'captured'}"
+
+
+def was_sent(out: Path, name: str, url: str) -> bool:
+    """Whether this page (its URL without any #fragment) already reached the brain on an earlier run. Only a save that recorded a failed
+    capture (brain_sent False) does not count; pages saved before brain_sent was recorded, and pages saved
+    with no capture attempted (brain_sent None), count as sent, as they always did."""
+    for p in out.glob(f"{name}-*.json"):
+        try:
+            saved = json.loads(p.read_text())
+        except ValueError:
+            continue  # a truncated or corrupt save must not stop the run
+        if isinstance(saved, dict) and urldefrag(str(saved.get("url")))[0] == urldefrag(url)[0] and saved.get("brain_sent", True) is not False:
+            return True
+    return False
 
 
 def summary(page: dict, path: Path) -> str:
@@ -306,13 +320,19 @@ def main(argv=None) -> int:
             seen.add(urldefrag(page["url"])[0])
             page["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             name = slug(page["url"])
-            sent_before = any(out.glob(f"{name}-*.md"))
             path = out / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json"
-            path.write_text(json.dumps(page, indent=1, ensure_ascii=False))
             md = path.with_suffix(".md")
             md.write_text(to_markdown(page))
-            note = ("" if a.no_brain or not shutil.which("brain") else "brain: sent on an earlier run, not sent again" if sent_before
-                    else to_brain(page, md))
+            page["brain_sent"], note = None, ""  # None: no capture attempted (--no-brain, or no brain on PATH)
+            if not a.no_brain and shutil.which("brain"):
+                if was_sent(out, name, page["url"]):
+                    page["brain_sent"], note = True, "brain: sent on an earlier run, not sent again"
+                else:
+                    # Save as not-sent before the capture, so the page is on disk if the run dies mid-capture.
+                    page["brain_sent"] = False
+                    path.write_text(json.dumps(page, indent=1, ensure_ascii=False))
+                    page["brain_sent"], note = to_brain(page, md)
+            path.write_text(json.dumps(page, indent=1, ensure_ascii=False))
             pages.append(page)
             if not a.json:
                 print(summary(page, path) + f"\n         {md}" + (f"\n  {note}" if note else ""), flush=True)
