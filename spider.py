@@ -192,8 +192,13 @@ def pick_follow(page: dict, seen: set[str], queue: list[str]) -> None:
     """Add the same-site links from the page's main content that haven't been visited or queued, in page order."""
     host = urlsplit(page["url"]).netloc
     for link in page["links"]:
-        u = urldefrag(link["href"])[0]
-        if link["kind"] == "link" and link.get("main", True) and urlsplit(u).netloc == host and u not in seen:
+        try:
+            u = urldefrag(link["href"])[0]
+            parts = urlsplit(u)
+        except ValueError:
+            continue  # a malformed link on the page must not stop the run
+        if (link["kind"] == "link" and link.get("main", True) and parts.scheme in ("http", "https")
+                and parts.netloc == host and u not in seen):
             seen.add(u)
             queue.append(u)
 
@@ -257,8 +262,8 @@ def was_sent(out: Path, name: str, url: str) -> bool:
     for p in out.glob(f"{name}-*.json"):
         try:
             saved = json.loads(p.read_text())
-        except ValueError:
-            continue  # a truncated or corrupt save must not stop the run
+        except (OSError, ValueError):
+            continue  # an unreadable, truncated or corrupt save must not stop the run
         if isinstance(saved, dict) and urldefrag(str(saved.get("url")))[0] == urldefrag(url)[0] and saved.get("brain_sent", True) is not False:
             return True
     return False
@@ -292,8 +297,13 @@ def main(argv=None) -> int:
     if not chrome:
         print("spider: can't find Chrome or Chromium; set CHROME to its path", file=sys.stderr)
         return 1
-    url = a.url if re.match(r"^[a-z]+://", a.url) else "https://" + a.url
-    if urlsplit(url).scheme not in ("http", "https"):
+    url = a.url if re.match(r"^[a-z]+://", a.url, re.I) else "https://" + a.url
+    try:
+        scheme = urlsplit(url).scheme
+    except ValueError as e:
+        print(f"spider: not a valid URL: {url} ({e})", file=sys.stderr)
+        return 1
+    if scheme not in ("http", "https"):
         print("spider: only http and https pages", file=sys.stderr)
         return 1
     follow = min(max(a.follow, 0), MAX_FOLLOW)
