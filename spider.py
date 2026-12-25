@@ -54,10 +54,11 @@ class WS:
         key = base64.b64encode(os.urandom(16)).decode()
         self.s.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\n"
                         f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-        self.buf = b""
+        self.buf = bytearray()  # grows in place: a big page's reply must not be copied on every read
         while b"\r\n\r\n" not in self.buf:
             self._more()
-        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        head, rest = self.buf.split(b"\r\n\r\n", 1)
+        self.buf = bytearray(rest)
         if b" 101 " not in head.split(b"\r\n")[0]:
             raise OSError("Chrome refused the DevTools connection")
         self.n = 0
@@ -71,7 +72,8 @@ class WS:
     def _take(self, n: int) -> bytes:
         while len(self.buf) < n:
             self._more()
-        out, self.buf = self.buf[:n], self.buf[n:]
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
         return out
 
     def _frame(self, op: int, data: bytes):
@@ -188,9 +190,10 @@ def scrape(ws: WS, url: str, js: str, opts: dict) -> dict:
     return evaluate(ws, f"{js}({json.dumps(opts)})", timeout=opts["time"] + 30)
 
 
-def pick_follow(page: dict, seen: set[str], queue: list[str]) -> None:
-    """Add the same-site links from the page's main content that haven't been visited or queued, in page order."""
-    host = urlsplit(page["url"]).netloc
+def pick_follow(page: dict, seen: set[str], queue: list[str], host: str | None = None) -> None:
+    """Add the same-site links from the page's main content that haven't been visited or queued, in page order.
+    The site is `host` (the run's first page) when given, so a page reached through a redirect can't move it."""
+    host = host or urlsplit(page["url"]).netloc
     for link in page["links"]:
         try:
             u = urldefrag(link["href"])[0]
@@ -313,13 +316,14 @@ def main(argv=None) -> int:
     out = VAR / "out"
     out.mkdir(parents=True, exist_ok=True)
 
-    proc, pages = None, []
+    proc, pages, stopped = None, [], False
     try:
         ws, proc = open_tab(chrome, profile, headless=a.quick)
         ws.call("Page.enable")
         if not a.quick:
             ws.call("Page.bringToFront")
         seen, queue = {urldefrag(url)[0]}, [url]
+        saved, site = set(), None  # pages saved this run (where they landed); the first page's host
         while queue and len(pages) <= follow:
             target = queue.pop(0)
             try:
@@ -327,10 +331,23 @@ def main(argv=None) -> int:
             except RuntimeError as e:
                 print(f"spider: {e}", file=sys.stderr)
                 continue
-            seen.add(urldefrag(page["url"])[0])
+            landed = urldefrag(page["url"])[0]
+            seen.add(landed)
+            if landed in saved:
+                print(f"spider: {target} led back to {landed}, already saved", file=sys.stderr)
+                continue
+            if site is not None and urlsplit(landed).netloc != site:
+                print(f"spider: {target} led off the site to {landed}, not saved", file=sys.stderr)
+                continue
+            site = site or urlsplit(landed).netloc
+            saved.add(landed)
             page["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             name = slug(page["url"])
-            path = out / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            path, n = out / f"{name}-{stamp}.json", 1
+            while path.exists() or path.with_suffix(".md").exists():  # a twin (same name, same second)
+                n += 1
+                path = out / f"{name}-{stamp}-{n}.json"
             md = path.with_suffix(".md")
             md.write_text(to_markdown(page))
             page["brain_sent"], note = None, ""  # None: no capture attempted (--no-brain, or no brain on PATH)
@@ -348,7 +365,7 @@ def main(argv=None) -> int:
                 print(summary(page, path) + f"\n         {md}" + (f"\n  {note}" if note else ""), flush=True)
             elif note:
                 print(f"spider: {note}", file=sys.stderr)
-            pick_follow(page, seen, queue)
+            pick_follow(page, seen, queue, site)
             if a.quick and queue:
                 time.sleep(1)  # headless is fast; don't hammer the site
     except (OSError, RuntimeError) as e:
@@ -356,6 +373,7 @@ def main(argv=None) -> int:
         return 1
     except KeyboardInterrupt:
         print("spider: stopped", file=sys.stderr)
+        stopped = True
     finally:
         if proc and (a.quick or a.close):
             proc.terminate()
@@ -367,6 +385,8 @@ def main(argv=None) -> int:
             shutil.rmtree(profile, ignore_errors=True)
     if a.json:
         print(json.dumps(pages if follow else pages[0] if pages else None, indent=1, ensure_ascii=False))
+    if stopped:
+        return 130  # cut short: what was caught is saved (and printed with --json), but the run did not finish
     return 0 if pages else 1
 
 
